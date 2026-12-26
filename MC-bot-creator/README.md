@@ -41,3 +41,9 @@ python bot.py --help
 https://github.com/Private-People/Open-source/tree/main/MC-bot-creator
 
 Main repo: https://github.com/Private-People/Open-source/tree/main
+
+---
+### Note
+Think this was made by AI? Go ahead, find an AI that can build this. I DARE you.
+
+TikTok: [@theprojecst](https://www.tiktok.com/@theprojecst)
