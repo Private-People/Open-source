@@ -19,17 +19,17 @@
 
 **1 bot (debug):**
 ```bash
-python bot.py --server "server.example.com" --name bot --bots 1 --v 26.3 --debug
+python bot.py --server "server.example.com" --name lol --bots 1 --v 26.3 --debug
 ```
 
 **10 bots:**
 ```bash
-python bot.py --server "server.example.com" --name bot --bots 10 --v 26.3
+python bot.py --server "server.example.com" --name lol --bots 10 --v 26.3
 ```
 
 **With chat enabled:**
 ```bash
-python bot.py --server "mawwrr.aternos.me" --name lo34l2 --v 26.3 --proto 777 --delay 0.5 --chat "Team PrP has hacked this server!" --chat-enable --bots 5 --chat-gap 0.2
+python bot.py --server "server.example.com" --name lol --v 26.3 --proto 777 --delay 0.5 --chat "Team PrP has hacked this server!" --chat-enable --bots 5 --chat-gap 0.2
 ```
 
 ### Help
