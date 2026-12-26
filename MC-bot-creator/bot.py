@@ -3,30 +3,25 @@
 """
 bot.py — minimal-RAM Minecraft offline-mode swarm bot.  v23
 
-v23 fixes
-  * ONE teleport confirm only (v22 sent two: the id at offset 0 *and* the id
-    at offset 33 -> the bogus one made the server throw "Invalid teleport
-    id", which drops the connection with no kick message: "joined then
-    instantly left")
-  * teleport layout chosen by packet LENGTH (>=50 bytes = new layout with
-    velocity doubles, id first; <50 = legacy, id trailing), not by protocol
-  * adaptive: if the link dies within 3s of a confirm, flip the layout and
-    remember it swarm-wide (max 3 flips)
-  * last 8 small play packets kept in a ring buffer; when the connection
-    dies during play each is tried as a text component and any readable
-    message is printed -- so a kick is visible even when the disconnect
-    pid for this protocol version is unknown
-  * debug logs skipped (big) pids too
-
-    python bot.py --server "mawwrr.aternos.me" --name bot --bots 1 --v 26.3 --debug
-    python bot.py --server "mawwrr.aternos.me" --name bot --bots 10 --v 26.3
+v30 fixes
+  * adds all bots first before chat-spam
+    usage:
+    
+    python bot.py --server "server.example.com" --name bot --bots 1 --v 26.3 --debug
+    python bot.py --server "server.example.com" --name bot --bots 10 --v 26.3
+    python bot.py --server "mawwrr.aternos.me" --name lo34l2 --v 26.3 --proto 777 --delay 0.5 --chat "Team PrP has hacked this server!" --chat-enable --bots 5 --chat-gap 0.2
+    help:
+    python bot.py --help
+    python.py --help
 """
+
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import os
 import random
 import re
 import socket
@@ -36,11 +31,12 @@ import time
 import uuid
 import zlib
 
-VERSION_STR = "v23"
+VERSION_STR = "v30"
 MAX_BOTS = 100
 MAX_FRAME = 2 * 1024 * 1024
 PROTO_PROBE_DELAY = 10.0
 MAX_PROTOCOL_PROBE = 850
+STATE_FILE_DEFAULT = "bot_state.json"
 
 # ==========================================================================
 #  Version tables
@@ -76,6 +72,8 @@ VERSION_TO_PROTOCOL = {
 
 # (keepalive c2s, keepalive s2c, disconnect s2c,
 #  position c2s, pos+look c2s, pos+look s2c)
+# 767+ rows are from Mojang's own packets report (server jar --reports);
+# 47-764 kept from the original table.
 PLAY_STATE_IDS = {
     47:  (0x00, 0x00, 0x40, 0x04, 0x06, 0x08),
     107: (0x0B, 0x1F, 0x1A, 0x0D, 0x0E, 0x2E),
@@ -86,16 +84,71 @@ PLAY_STATE_IDS = {
     735: (0x10, 0x21, 0x1A, 0x12, 0x13, 0x36),
     759: (0x11, 0x23, 0x17, 0x13, 0x14, 0x3C),
     764: (0x15, 0x24, 0x1B, 0x17, 0x18, 0x3F),
-    766: (0x18, 0x26, 0x1D, 0x19, 0x1A, 0x41),
-    768: (0x18, 0x26, 0x1D, 0x19, 0x1A, 0x41),
-    772: (0x18, 0x26, 0x1D, 0x19, 0x1A, 0x41),
-    777: (0x18, 0x26, 0x1D, 0x19, 0x1A, 0x41),
+    # 1.20.5/1.20.6 — not covered by the report fixtures; uses 1.21's ids
+    766: (0x18, 0x26, 0x1D, 0x1A, 0x1B, 0x40),
+    767: (0x18, 0x26, 0x1D, 0x1A, 0x1B, 0x40),   # 1.21 / 1.21.1
+    768: (0x1A, 0x27, 0x1D, 0x1C, 0x1D, 0x42),   # 1.21.2 / 1.21.3
+    769: (0x1A, 0x27, 0x1D, 0x1C, 0x1D, 0x42),   # 1.21.4
+    770: (0x1A, 0x26, 0x1C, 0x1C, 0x1D, 0x41),   # 1.21.5
+    771: (0x1B, 0x26, 0x1C, 0x1D, 0x1E, 0x41),   # 1.21.6
+    772: (0x1B, 0x26, 0x1C, 0x1D, 0x1E, 0x41),   # 1.21.7 / 1.21.8
+    773: (0x1B, 0x2B, 0x20, 0x1D, 0x1E, 0x46),   # 1.21.9 / 1.21.10
+    774: (0x1B, 0x2B, 0x20, 0x1D, 0x1E, 0x46),   # 1.21.11
+    775: (0x1C, 0x2C, 0x20, 0x1E, 0x1F, 0x48),   # 26.1
+    776: (0x1C, 0x2C, 0x20, 0x1E, 0x1F, 0x48),   # 26.2
+    777: (0x1C, 0x2D, 0x20, 0x1E, 0x1F, 0x49),   # 26.3
 }
+
+# serverbound "client tick end" — empty packet sent every client tick (768+)
+CLIENT_TICK_END = {
+    768: 0x0B, 769: 0x0B, 770: 0x0B, 771: 0x0C, 772: 0x0C, 773: 0x0C,
+    774: 0x0C, 775: 0x0D, 776: 0x0D, 777: 0x0D,
+}
+
+# serverbound "player loaded" — empty packet sent once after world load (769+)
+PLAYER_LOADED = {
+    769: 0x2A, 770: 0x2A, 771: 0x2B, 772: 0x2B, 773: 0x2B, 774: 0x2B,
+    775: 0x2C, 776: 0x2C, 777: 0x2C,
+}
+
+
+def client_tick_end_for(protocol: int):
+    best = None
+    for k in CLIENT_TICK_END:
+        if k <= protocol and (best is None or k > best):
+            best = k
+    return CLIENT_TICK_END.get(best)
+
+
+def player_loaded_for(protocol: int):
+    best = None
+    for k in PLAYER_LOADED:
+        if k <= protocol and (best is None or k > best):
+            best = k
+    return PLAYER_LOADED.get(best)
+
+# serverbound play "chat command" — bare command string, no signature fields
+CHAT_COMMAND_IDS = {
+    767: 0x04, 768: 0x05, 769: 0x05, 770: 0x05,
+    771: 0x06, 772: 0x06, 773: 0x06, 774: 0x06,
+    775: 0x07, 776: 0x07, 777: 0x07,
+}
+
+
+def chat_command_id_for(protocol: int) -> int:
+    best = None
+    for k in CHAT_COMMAND_IDS:
+        if k <= protocol and (best is None or k > best):
+            best = k
+    return CHAT_COMMAND_IDS.get(best, 0x05)
+
 
 # serverbound play "chat message" — best effort, override with --chat-id
 CHAT_IDS = {
     47: 0x01, 107: 0x02, 335: 0x02, 393: 0x02, 477: 0x03, 578: 0x03,
-    758: 0x03, 759: 0x04, 760: 0x05, 764: 0x05, 766: 0x06, 768: 0x07,
+    758: 0x03, 759: 0x04, 760: 0x05, 764: 0x05, 766: 0x06, 767: 0x06,
+    768: 0x07, 769: 0x07, 770: 0x07, 771: 0x08, 772: 0x08, 773: 0x08,
+    774: 0x08, 775: 0x09, 776: 0x09, 777: 0x09,
 }
 
 # English text for the disconnect translate-keys we care about
@@ -471,6 +524,64 @@ class Framing:
 
 
 # ==========================================================================
+#  Modern sync-position codec (protocol >= 768, 1.21.2+)
+# ==========================================================================
+# Wire (all versions 768-777): teleportId varint FIRST, then x,y,z +
+# dx,dy,dz (6 doubles), yaw,pitch (floats), relatives as a u32 bitfield
+# (bit0 x, bit1 y, bit2 z, bit3 yaw, bit4 pitch, bit5 dx ...).
+# In 26.2+ (protocol >= 776) accept_teleportation additionally carries
+# the resolved x,y,z + yaw,pitch after the id — sending only the id makes
+# the server read NaN coordinates and kick with
+# "Invalid move player packet received" ~1s after joining.
+_MODERN_POS = struct.Struct(">ddddddff")
+
+
+def _plausible_sync(x, y, z, yaw, pitch):
+    for v in (x, y, z, yaw, pitch):
+        if v != v:                       # NaN
+            return False
+        if abs(v) > 3.0e7:               # absurd coordinate
+            return False
+    return -90.5 <= pitch <= 90.5
+
+
+def parse_sync_pos_modern(payload: bytes):
+    """Returns (teleport_id, x, y, z, yaw, pitch, rel_flags) or None."""
+    tid, off = read_varint(payload, 0)
+    if tid is None or not (0 <= tid < (1 << 31)):
+        return None
+    if off + 60 > len(payload):
+        return None
+    try:
+        x, y, z, _dx, _dy, _dz, yaw, pitch = _MODERN_POS.unpack_from(
+            payload, off)
+    except struct.error:
+        return None
+    if not _plausible_sync(x, y, z, yaw, pitch):
+        return None
+    try:
+        rels, = struct.unpack_from(">I", payload, off + 56)
+    except struct.error:
+        rels = 0
+    return (tid, x, y, z, yaw, pitch, rels)
+
+
+def _apply_relatives(cur_x, cur_y, cur_z, cur_yaw, cur_pitch,
+                     x, y, z, yaw, pitch, rels):
+    if rels & 0x01:
+        x += cur_x
+    if rels & 0x02:
+        y += cur_y
+    if rels & 0x04:
+        z += cur_z
+    if rels & 0x08:
+        yaw += cur_yaw
+    if rels & 0x10:
+        pitch += cur_pitch
+    return x, y, z, yaw, pitch
+
+
+# ==========================================================================
 #  Per-protocol state tables
 # ==========================================================================
 
@@ -516,9 +627,11 @@ def config_ids_for(protocol: int):
         s2c = {
             "cookie_request": 0x00, "plugin": 0x01, "disconnect": 0x02,
             "finish": 0x03, "keepalive": 0x04, "ping": 0x05,
-            "registry": 0x06, "remove_pack": 0x07, "add_pack": 0x08,
-            "store_cookie": 0x09, "transfer": 0x0A,
-            "feature_flags": 0x0B, "tags": 0x0C, "known_packs": 0x0D,
+            "reset_chat": 0x06,
+            "registry": 0x07, "remove_pack": 0x08, "add_pack": 0x09,
+            "store_cookie": 0x0A, "transfer": 0x0B,
+            "feature_flags": 0x0C, "tags": 0x0D,
+            "known_packs": 0x0E,
         }
     elif protocol <= 776:
         c2s = {
@@ -534,7 +647,7 @@ def config_ids_for(protocol: int):
             "store_cookie": 0x0A, "transfer": 0x0B,
             "feature_flags": 0x0C, "tags": 0x0D, "known_packs": 0x0E,
         }
-    else:   # 26.3+ — verified: known_packs sits at 0x0F
+    else:   # 26.3+ (777) — Mojang report: known_packs at 0x0F
         c2s = {
             "client_info": 0x00, "cookie": 0x01, "plugin": 0x02,
             "finish": 0x03, "keepalive": 0x04, "pong": 0x05,
@@ -545,9 +658,8 @@ def config_ids_for(protocol: int):
             "finish": 0x03, "keepalive": 0x04, "ping": 0x05,
             "reset_chat": 0x06,
             "registry": 0x07, "remove_pack": 0x08, "add_pack": 0x09,
-            "store_cookie": 0x0A, "transfer": 0x0B,
-            "feature_flags": 0x0C, "tags": 0x0D,
-            "unknown_new": 0x0E,
+            "store_cookie": 0x0B, "transfer": 0x0C,
+            "feature_flags": 0x0D, "tags": 0x0E,
             "known_packs": 0x0F,
         }
     return c2s, s2c
@@ -582,6 +694,10 @@ def client_info_payload(protocol: int, view_distance: int = 6) -> bytes:
     return out
 
 
+# unsigned chat for 1.19.1+ / 26.x — verified against a native-777 client:
+# message + timestamp + salt + absent-signature + message-count + 20-bit
+# fixed bitset acknowledgement (3 bytes) + checksum byte
+# (an unsigned 0 checksum is written as 1).
 def chat_payload(protocol: int, text: str, fmt: str = "auto") -> bytes:
     mode = fmt
     if mode == "auto":
@@ -590,15 +706,38 @@ def chat_payload(protocol: int, text: str, fmt: str = "auto") -> bytes:
     if mode == "text":
         return body
     ts = int(time.time() * 1000) & 0x7FFFFFFFFFFFFFFF
-    salt = random.getrandbits(63)
+    salt = 0
     body += struct.pack(">q", ts)
     body += struct.pack(">q", salt)
-    body += b"\x00"                                  # no signature
+    body += b"\x00"                                  # signature: absent
     if mode == "plain":
         return body
     body += pack_varint(0)                           # message count
-    body += b"\x00" * 160                            # 20-long bitset
+    body += b"\x00\x00\x00"                        # acknowledged: 20-bit bitset
+    body += b"\x01"                                  # checksum (0 encodes as 1)
     return body
+
+
+CHAT_MAX_CHARS = 240          # keep every chunk well under the 256 limit
+
+
+def load_file_chat_lines(path: str):
+    """Read a file for chat-printing: splitlines, split long lines into
+    <=240-char chunks, blank lines become a single space (vanilla rejects
+    empty chat messages). Returns the list of chunks."""
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        raw = fh.read().splitlines()
+    out = []
+    for ln in raw:
+        ln = ln.rstrip("\r\n")
+        if not ln:
+            out.append(" ")
+            continue
+        while len(ln) > CHAT_MAX_CHARS:
+            out.append(ln[:CHAT_MAX_CHARS])
+            ln = ln[CHAT_MAX_CHARS:]
+        out.append(ln)
+    return out
 
 
 # ==========================================================================
@@ -655,25 +794,29 @@ async def status_ping(host: str, port: int, timeout: float = 8.0):
 
 
 # ==========================================================================
-#  Shared swarm state
+#  Shared swarm state  +  persistence
 # ==========================================================================
 
 class Swarm:
     __slots__ = ("direct", "confirmed_protocol", "_next_connect", "min_interval",
                  "chat_text", "chat_interval", "chat_gap", "last_chat",
                  "chat_disabled", "chat_id", "chat_format",
-                 "teleport_layout", "tele_attempts", "troll")
+                 "teleport_layout", "tele_attempts", "troll",
+                 "persist_enabled", "state_file", "state",
+                 "file_mode", "file_lines", "file_pos", "file_lock",
+                 "expected_bots", "joined_bots", "all_joined")
 
     def __init__(self, min_interval: float = 5.0, chat: str = "",
                  chat_interval: float = 30.0, chat_gap: float = 1.5,
                  chat_id=None, chat_format: str = "auto",
-                 teleport_layout: str = "auto", troll: bool = False):
+                 teleport_layout: str = "auto", troll: bool = False,
+                 persist: bool = True, state_file: str = STATE_FILE_DEFAULT):
         self.direct = None
         self.confirmed_protocol = None
         self._next_connect = 0.0
         self.min_interval = max(0.0, float(min_interval))
         self.chat_text = chat or ""
-        self.chat_interval = max(1.0, float(chat_interval))
+        self.chat_interval = max(0.3, float(chat_interval))
         self.chat_gap = max(0.0, float(chat_gap))
         self.last_chat = 0.0
         self.chat_disabled = False
@@ -685,7 +828,81 @@ class Swarm:
             else teleport_layout
         self.tele_attempts = 0
         self.troll = bool(troll)
+        self.file_mode = False
+        self.file_lines = []
+        self.file_pos = 0
+        self.file_lock = asyncio.Lock()
+        self.expected_bots = 1
+        self.joined_bots = 0
+        self.all_joined = asyncio.Event()
 
+        self.persist_enabled = bool(persist)
+        self.state_file = state_file
+        self.state = {
+            "version": VERSION_STR,
+            "direct": None,          # [host, port]  Aternos/connect proxy
+            "protocol": None,        # last confirmed protocol
+            "teleport_layout": None, # "front" / "tail"
+            "chat_id": chat_id,
+            "chat_format": chat_format,
+            "chat_disabled": False,
+            "names": [],             # names we've tried
+            "hosts": {},             # per-host: last_kick, teleport_layout
+        }
+        if self.persist_enabled:
+            self._load_state()
+            # apply persisted settings
+            if self.state.get("direct"):
+                self.direct = tuple(self.state["direct"])
+            if self.state.get("teleport_layout"):
+                self.teleport_layout = self.state["teleport_layout"]
+            if self.state.get("chat_disabled"):
+                self.chat_disabled = True
+            if self.state.get("chat_id") is not None:
+                self.chat_id = self.state["chat_id"]
+            if self.state.get("chat_format"):
+                self.chat_format = self.state["chat_format"]
+            if self.state.get("protocol") is not None:
+                self.confirmed_protocol = int(self.state["protocol"])
+
+    # ---- persistence -------------------------------------------------- #
+    def _load_state(self):
+        try:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k in list(self.state.keys()):
+                    if k in data:
+                        self.state[k] = data[k]
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+    def persist(self):
+        if not self.persist_enabled:
+            return
+        try:
+            self.state["direct"] = list(self.direct) if self.direct else None
+            self.state["teleport_layout"] = self.teleport_layout
+            self.state["chat_id"] = self.chat_id
+            self.state["chat_format"] = self.chat_format
+            self.state["chat_disabled"] = self.chat_disabled
+            self.state["protocol"] = self.confirmed_protocol
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.state, f, indent=2)
+            os.replace(tmp, self.state_file)
+        except Exception:
+            pass
+
+    def remember_host(self, key: str, **kw):
+        hosts = self.state.setdefault("hosts", {})
+        entry = hosts.get(key, {})
+        entry.update(kw)
+        hosts[key] = entry
+
+    # ---- connection pacing -------------------------------------------- #
     async def acquire_slot(self):
         """One connection per min_interval, atomic within one loop tick.
 
@@ -745,23 +962,28 @@ class Bot:
     CONNECT_TIMEOUT = 15.0
     LOGIN_TIMEOUT = 20.0
     CONFIG_TIMEOUT = 60.0
-    SILENCE_TIMEOUT = 90.0
-    FAST_RECONNECT = 3.0   # quick retry after disconnect
-    MAX_RECONNECT_JITTER = 1.5
+    SILENCE_TIMEOUT = 120.0
+    FAST_RECONNECT = 2.0     # a kicked (in-play) bot comes straight back
+    MIN_RECONNECT = 1.0      # backoff floor
+    MAX_RECONNECT = 300.0    # backoff ceiling for never-connected bots
+    REJOIN_JITTER = 1.1      # tight jitter so "fast" stays fast
+    HEARTBEAT = 5.0          # stay-alive position broadcast
 
     __slots__ = (
         "host", "port", "name", "protocol", "play", "config_c2s", "config_s2c",
         "reader", "writer", "framing", "inbuf",
-        "pos_x", "pos_y", "pos_z",
-        "cached_direct", "swarm", "reconnect", "debug",
+        "pos_x", "pos_y", "pos_z", "_yaw", "_pitch",
+        "cached_direct", "swarm", "reconnect", "debug", "heartbeat",
         "already_hits", "offline_hits", "throttle_hits", "whitelist_hits",
         "_joined_at", "_delay", "ka_seen", "ka_alias", "eight_hits",
         "_chat_task", "_chat_logged", "_chat_at",
-        "_tele_sent_at", "_tele_used", "recent", "_just_in_play",
+        "_tele_sent_at", "_tele_used", "recent", "_was_in_play",
+        "_fail_streak", "_hb_task", "_tele_received", "_first_pos_sent",
+        "_tick_task", "_player_loaded_sent",
     )
 
     def __init__(self, host, port, name, protocol,
-                 swarm, reconnect=10.0, debug=False):
+                 swarm, reconnect=10.0, debug=False, heartbeat=HEARTBEAT):
         self.host = host
         self.port = port
         self.name = name
@@ -773,10 +995,13 @@ class Bot:
         self.framing = Framing()
         self.inbuf = bytearray()
         self.pos_x = self.pos_y = self.pos_z = 0.0
+        self._yaw = 0.0
+        self._pitch = 0.0
         self.cached_direct = None
         self.swarm = swarm
         self.reconnect = max(1.0, float(reconnect))
         self.debug = debug
+        self.heartbeat = max(1.0, float(heartbeat))
         self.already_hits = 0
         self.offline_hits = 0
         self.throttle_hits = 0
@@ -792,6 +1017,13 @@ class Bot:
         self._tele_sent_at = 0.0
         self._tele_used = None
         self.recent = []
+        self._was_in_play = False
+        self._fail_streak = 0
+        self._hb_task = None
+        self._tele_received = False
+        self._first_pos_sent = False
+        self._tick_task = None
+        self._player_loaded_sent = False
 
     def log(self, msg: str):
         print(f"[{self.name}] {msg}", flush=True)
@@ -805,21 +1037,39 @@ class Bot:
         self.play = play_ids_for(p)
         self.config_c2s, self.config_s2c = config_ids_for(p)
 
+    # ---- reconnect scheduling ---------------------------------------- #
+    def _note_connect_failure(self):
+        """A *never-connected* failure — back off so we don't get banned."""
+        self._fail_streak += 1
+
+    def _backoff_delay(self) -> float:
+        d = self.reconnect * (2 ** min(self._fail_streak, 5))
+        return min(max(d, self.MIN_RECONNECT), self.MAX_RECONNECT)
+
     async def run(self):
         while True:
+            self._was_in_play = False
             try:
                 await self._attempt()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.log(f"error: {exc.__class__.__name__}: {exc}")
-                self._delay = self.reconnect
-            # reconnect faster if we were actually in play (got kicked),
-            # slower if we never connected (throttled / offline)
-            delay = self._delay
-            if self._just_in_play:
-                delay = min(delay, self.FAST_RECONNECT)
-            await asyncio.sleep(delay * random.uniform(0.85, self.MAX_RECONNECT_JITTER))
+                self._note_connect_failure()
+
+            # FAST reconnect if we were actually in play (got kicked);
+            # otherwise use the (exponential) backoff for a bot that never
+            # managed to connect.
+            if self._was_in_play:
+                delay = self.FAST_RECONNECT
+            elif self._delay > 0:
+                delay = self._delay
+            else:
+                delay = self._backoff_delay()
+            self.dbg(f"next reconnect in {delay:.1f}s "
+                     f"(was_in_play={self._was_in_play}, "
+                     f"fails={self._fail_streak})")
+            await asyncio.sleep(delay * random.uniform(0.9, self.REJOIN_JITTER))
 
     def _target(self):
         if self.cached_direct:
@@ -853,6 +1103,12 @@ class Bot:
         self.inbuf = bytearray()
         self.framing = Framing()
         self.pos_x = self.pos_y = self.pos_z = 0.0
+        self._yaw = self._pitch = 0.0
+        self.ka_seen = False
+        self.ka_alias = 0
+        self.eight_hits = {}
+        self._tele_received = False
+        self._first_pos_sent = False
 
         try:
             await self._handshake_and_login(host, port)
@@ -1021,9 +1277,22 @@ class Bot:
                 await self._send(c2s["pong"], payload)
                 continue
 
+            # 1.20.5+ cookie request during configuration — must answer or
+            # the server hangs us in config (=> "joined then vanished")
+            cr = s2c.get("cookie_request")
+            if cr is not None and pid == cr:
+                ident, _ = read_string(payload, 0)
+                if ident is not None:
+                    await self._send(c2s.get("cookie"),
+                                     pack_string(ident) + b"\x00")
+                continue
+
             kp = s2c.get("known_packs")
             if kp is not None and pid == kp:
-                await self._send(c2s["known_packs"], b"\x00")
+                # echo the offered pack list back verbatim (same format
+                # both directions) — telling vanilla we know no packs
+                # can make it wait on us forever
+                await self._send(c2s["known_packs"], payload)
                 continue
 
             ap = s2c.get("add_pack")
@@ -1045,6 +1314,11 @@ class Bot:
         self.whitelist_hits = 0
         self._delay = self.reconnect
         self._joined_at = time.monotonic()
+        sw0 = self.swarm
+        if sw0 is not None:
+            sw0.joined_bots += 1
+            if sw0.expected_bots and sw0.joined_bots >= sw0.expected_bots:
+                sw0.all_joined.set()
         self.ka_seen = False
         self.ka_alias = 0
         self.eight_hits = {}
@@ -1053,15 +1327,28 @@ class Bot:
         self._tele_sent_at = 0.0
         self._tele_used = None
         self.recent = []
-        self._just_in_play = False
+        # a successful join resets the never-connected backoff and flips us
+        # into "fast reconnect" mode for the next kick
+        self._was_in_play = True
+        self._fail_streak = 0
 
         if self.swarm and self.swarm.confirmed_protocol != self.protocol:
             self.swarm.confirmed_protocol = self.protocol
+            self.swarm.persist()
             self.dbg(f"swarm: locked protocol at {self.protocol}")
 
         self.framing.interesting = {ka_s2c, disc_s2c, pos_look_s2c}
-        if self.swarm and self.swarm.chat_text and not self.swarm.chat_disabled:
+        self._player_loaded_sent = False
+        if (self.swarm and not self.swarm.chat_disabled
+                and (self.swarm.chat_text or self.swarm.file_mode)):
             self._chat_task = asyncio.create_task(self._chat_loop())
+        # keep the player "alive" so idle / anti-AFK / movement validators
+        # don't drop a silent bot
+        self._hb_task = asyncio.create_task(self._heartbeat_loop())
+        # 1.21.2+ / 26.x: send client_tick_end every client tick like a
+        # real client
+        if client_tick_end_for(self.protocol) is not None:
+            self._tick_task = asyncio.create_task(self._tick_end_loop())
 
         try:
             while True:
@@ -1117,8 +1404,56 @@ class Bot:
             if self._chat_task is not None:
                 self._chat_task.cancel()
                 self._chat_task = None
+            if self._hb_task is not None:
+                self._hb_task.cancel()
+                self._hb_task = None
+            if self._tick_task is not None:
+                self._tick_task.cancel()
+                self._tick_task = None
 
     # ------------------------------------------------------------------ #
+    async def _tick_end_loop(self):
+        pid = client_tick_end_for(self.protocol)
+        if pid is None:
+            return
+        try:
+            while True:
+                await asyncio.sleep(0.05)
+                if self._joined_at == 0.0:
+                    return
+                if not await self._send(pid, b""):
+                    return
+        except asyncio.CancelledError:
+            return
+
+    async def _player_loaded_once(self):
+        pid = player_loaded_for(self.protocol)
+        if pid is None or self._player_loaded_sent:
+            return
+        self._player_loaded_sent = True
+        await self._send(pid, b"")
+
+    async def _heartbeat_loop(self):
+        _ka_c2s, _ka_s2c, _disc, _pos_c2s, pos_look_c2s, _pls2c = self.play
+        # small grace so the first server teleport lands before we assert
+        # a position
+        await asyncio.sleep(1.5)
+        while True:
+            await asyncio.sleep(self.heartbeat)
+            if self._joined_at == 0.0:
+                return
+            # gentle random walk so we look like a live player, not a bot
+            # frozen at spawn (beats idle / anti-AFK kicks)
+            self.pos_x += random.uniform(-0.15, 0.15)
+            self.pos_z += random.uniform(-0.15, 0.15)
+            self._yaw = (self._yaw + random.uniform(-10.0, 10.0)) % 360.0
+            ok = await self._send(
+                pos_look_c2s,
+                _POS_STRUCT.pack(self.pos_x, self.pos_y, self.pos_z,
+                                 self._yaw, self._pitch, 1))
+            if not ok:
+                return
+
     def _play_closed(self, reason: str):
         sw = self.swarm
         elapsed = 0.0
@@ -1135,51 +1470,21 @@ class Bot:
                 break
         self.recent = []
 
-        # did we just send a teleport confirmation that the server rejected?
+        # exactly one confirmation per teleport — duplicated/garbled
+        # confirms make vanilla kick ("Invalid teleport id" /
+        # "Invalid move player packet received")
         if (sw is not None and self._tele_sent_at
-                and time.monotonic() - self._tele_sent_at < 3.0
-                and sw.tele_attempts < 3):
-            sw.tele_attempts += 1
-            cur = self._tele_used or sw.teleport_layout or "tail"
-            sw.teleport_layout = "front" if cur == "tail" else "tail"
-            self.log(f"teleport confirm appears rejected — switching to "
-                     f"'{sw.teleport_layout}' layout")
+                and time.monotonic() - self._tele_sent_at < 3.0):
+            self.log("connection dropped right after teleport confirm — "
+                     "server rejected it")
 
     # ------------------------------------------------------------------ #
-    def _teleport_layout_for(self, payload: bytes) -> str:
-        sw = self.swarm
-        if sw is not None and sw.teleport_layout:
-            return sw.teleport_layout
-        # new layout carries velocity doubles -> 57+ bytes
-        return "front" if len(payload) >= 50 else "tail"
-
     async def _handle_teleport(self, payload: bytes, pos_look_c2s: int):
-        if self.protocol == 47:
+        p = self.protocol
+
+        # ---------------- legacy layout (1.8 .. 1.21.1) ---------------- #
+        if p <= 767:
             if len(payload) < 33:
-                return
-            try:
-                x, y, z, yaw, pitch, flags = _POS_STRUCT.unpack_from(payload, 0)
-            except struct.error:
-                return
-            self.pos_x, self.pos_y, self.pos_z = x, y, z
-            await self._send(pos_look_c2s,
-                             _POS_STRUCT.pack(x, y, z, yaw, pitch, 1))
-            return
-
-        layout = self._teleport_layout_for(payload)
-        tid = None
-
-        if layout == "front":
-            tid, off = read_varint(payload, 0)
-            if tid is None or tid < 0:
-                return
-            try:
-                x, y, z = struct.unpack_from(">ddd", payload, off)
-                self.pos_x, self.pos_y, self.pos_z = x, y, z
-            except struct.error:
-                pass
-        else:
-            if len(payload) < 34:
                 return
             try:
                 x, y, z, yaw, pitch, flags = _POS_STRUCT.unpack_from(payload, 0)
@@ -1191,22 +1496,65 @@ class Bot:
                 y += self.pos_y
             if flags & 0x04:
                 z += self.pos_z
+            if flags & 0x08:
+                yaw += self._yaw
+            if flags & 0x10:
+                pitch += self._pitch
             self.pos_x, self.pos_y, self.pos_z = x, y, z
+            self._yaw, self._pitch = yaw, pitch
+            self._tele_received = True
+            self._tele_sent_at = time.monotonic()
+            if p == 47:
+                # 1.8 has no teleport-confirm packet; pos+look confirms it
+                await self._send(pos_look_c2s,
+                                 _POS_STRUCT.pack(x, y, z, yaw, pitch, 1))
+                return
+            # 1.9 .. 1.21.1: teleport id is a varint after the flags byte
             tid, _ = read_varint(payload, 33)
             if tid is None or tid < 0:
                 return
+            self._tele_used = "legacy"
+            await self._send(0x00, pack_varint(tid))
+            await self._send(pos_look_c2s,
+                             _POS_STRUCT.pack(x, y, z, yaw, pitch, 1))
+            await self._player_loaded_once()
+            return
 
-        # exactly ONE confirmation -- a duplicate id makes vanilla throw
-        # "Invalid teleport id" and drop the connection
+        # ---------------- modern layout (1.21.2+ / 26.x) ---------------- #
+        parsed = parse_sync_pos_modern(payload)
+        if parsed is None:
+            self.dbg(f"!! unparsable sync-position packet, {len(payload)} B")
+            return
+        tid, x, y, z, yaw, pitch, rels = parsed
+        x, y, z, yaw, pitch = _apply_relatives(
+            self.pos_x, self.pos_y, self.pos_z, self._yaw, self._pitch,
+            x, y, z, yaw, pitch, rels)
+        self.pos_x, self.pos_y, self.pos_z = x, y, z
+        self._yaw, self._pitch = yaw, pitch
+        self._tele_received = True
         self._tele_sent_at = time.monotonic()
-        self._tele_used = layout
-        await self._send(0x00, pack_varint(tid))
+        self._tele_used = "modern"
+        # exactly ONE confirmation, in the shape the server expects
+        if p >= 776:   # 26.2+: resolved position rides in accept_teleportation
+            confirm = (pack_varint(tid) +
+                       struct.pack(">dddff", x, y, z, yaw, pitch))
+        else:          # 1.21.2 .. 1.21.11: teleport id only
+            confirm = pack_varint(tid)
+        await self._send(0x00, confirm)
+        # vanilla re-asserts the resolved position right after confirming
+        await self._send(pos_look_c2s,
+                         _POS_STRUCT.pack(x, y, z, yaw, pitch, 1))
+        await self._player_loaded_once()
 
     # ------------------------------------------------------------------ #
     async def _chat_loop(self):
         sw = self.swarm
+        if sw.file_mode:
+            await self._file_chat_loop()
+            return
         parts = sw.chat_text.split("|") if "|" in sw.chat_text else None
-        await asyncio.sleep(random.uniform(1.0, max(2.0, sw.chat_interval)))
+        await self._wait_all_joined()
+        await asyncio.sleep(random.uniform(0.3, 0.8))
         idx = 0
         while True:
             if sw.chat_disabled or not sw.chat_text or self._joined_at == 0.0:
@@ -1222,8 +1570,17 @@ class Bot:
             await sw.chat_slot()
             if sw.chat_disabled:
                 return
-            pid = sw.chat_id if sw.chat_id is not None else chat_id_for(self.protocol)
-            payload = chat_payload(self.protocol, text, sw.chat_format)
+            if text.startswith("/"):
+                # slash-commands go as chat_command: a bare command string
+                # with no signature fields at all, which is the one channel
+                # that works on servers with secure chat enforced
+                pid = (sw.chat_id if sw.chat_id is not None
+                       else chat_command_id_for(self.protocol))
+                payload = pack_string(text[1:])
+            else:
+                pid = (sw.chat_id if sw.chat_id is not None
+                       else chat_id_for(self.protocol))
+                payload = chat_payload(self.protocol, text, sw.chat_format)
             self._chat_at = time.monotonic()
             ok = await self._send(pid, payload)
             if not self._chat_logged:
@@ -1238,7 +1595,64 @@ class Bot:
                 delay = min(delay, 2.0)
             await asyncio.sleep(delay * random.uniform(0.85, 1.15))
 
+    async def _wait_all_joined(self):
+        sw = self.swarm
+        if sw is None or sw.all_joined.is_set():
+            return
+        if sw.expected_bots <= 1:
+            sw.all_joined.set()
+            return
+        try:
+            await asyncio.wait_for(sw.all_joined.wait(), timeout=90.0)
+            self.log("all bots joined — chat starting together")
+        except asyncio.TimeoutError:
+            self.log("not all bots joined after 90s — starting chat anyway")
+            sw.all_joined.set()
+
     # ------------------------------------------------------------------ #
+    async def _file_chat_loop(self):
+        sw = self.swarm
+        if not sw.file_lines:
+            return
+        # small grace so the join settles before the banner starts printing
+        await self._wait_all_joined()
+        await asyncio.sleep(random.uniform(0.3, 0.8))
+        pid_msg = sw.chat_id if sw.chat_id is not None else chat_id_for(
+            self.protocol)
+        pid_cmd = sw.chat_id if sw.chat_id is not None \
+            else chat_command_id_for(self.protocol)
+        while True:
+            if sw.chat_disabled or self._joined_at == 0.0:
+                return
+            # whole claim happens under one lock: gap wait, fetch next line,
+            # stamp time, send — so lines can never interleave or reorder
+            async with sw.file_lock:
+                now = time.monotonic()
+                wait = sw.last_chat + sw.chat_gap - now
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                if sw.chat_disabled or self._joined_at == 0.0:
+                    return
+                line = sw.file_lines[sw.file_pos]
+                n = len(sw.file_lines)
+                sw.file_pos = (sw.file_pos + 1) % n
+                if line.startswith("/"):
+                    pid, payload = pid_cmd, pack_string(line[1:])
+                else:
+                    pid = pid_msg
+                    payload = chat_payload(self.protocol, line, sw.chat_format)
+                self._chat_at = time.monotonic()
+                sw.last_chat = self._chat_at
+                ok = await self._send(pid, payload)
+                if not self._chat_logged:
+                    self.log(f"file chat: printing {n} chunks line-per-message")
+                    self._chat_logged = True
+                # always show the send — cheap, and the only way to tell
+                # "server ate it" from "we never sent"
+                self.log(f"file chat [{sw.file_pos}/{n}] -> {line!r}")
+                if not ok:
+                    return
+
     def _on_disconnect(self, payload: bytes, state: str, extra=None):
         text = decode_component(payload)
         self.log(f"kicked ({state}): {text or '<no text>'}")
@@ -1251,13 +1665,20 @@ class Bot:
             self._joined_at = 0.0
         self._delay = self.reconnect
 
-        if (state == "play" and self._chat_at
-                and time.monotonic() - self._chat_at < 3.0
-                and self.swarm is not None and not self.swarm.chat_disabled
-                and CHAT_BAD_RE.search(text or "")):
+        hostkey = f"{self.host}:{self.port}"
+        self.swarm.remember_host(hostkey, last_kick=text[:240])
+
+        if state == "play" and self._chat_at \
+                and time.monotonic() - self._chat_at < 3.0 \
+                and self.swarm is not None and not self.swarm.chat_disabled \
+                and CHAT_BAD_RE.search(text or ""):
             self.swarm.chat_disabled = True
+            self.swarm.persist()
             self.log("chat disabled — the server rejected our chat packet. "
-                     "Try --chat-format text, or --chat-id 0x05 .. 0x09")
+                     "To re-enable: stop the bot, delete bot_state.json "
+                     "(or set \"chat_disabled\": false inside it), "
+                     "and restart. Slash-commands (--chat \"/me hi\") "
+                     "bypass secure-profile checks.")
         if state == "play":
             self._chat_at = 0.0
 
@@ -1270,6 +1691,7 @@ class Bot:
                 self.cached_direct = target
                 if self.swarm and self.swarm.direct is None:
                     self.swarm.direct = target
+                self.swarm.persist()
                 self.log(f"redirected -> {rhost}:{rport}")
                 self._delay = 1.0
             else:
@@ -1279,6 +1701,8 @@ class Bot:
         if WHITELIST_RE.search(text):
             self.whitelist_hits += 1
             self._delay = min(300.0, 60.0 * (2 ** (self.whitelist_hits - 1)))
+            self._note_connect_failure()
+            self.swarm.persist()
             self.log(f"WHITELIST REQUIRED — admin must run: "
                      f"/whitelist add {self.name}   (retry in {self._delay:.0f}s)")
             return
@@ -1294,10 +1718,12 @@ class Bot:
 
         if THROTTLED_RE.search(text):
             self.throttle_hits += 1
+            self._note_connect_failure()
             base = max(20.0, self.reconnect)
             self._delay = min(180.0, base * (2 ** (self.throttle_hits - 1)))
             if self.swarm is not None:
                 self.swarm.push_back(15.0)
+            self.swarm.persist()
             self.log(f"throttled x{self.throttle_hits} — waiting "
                      f"{self._delay:.0f}s")
             return
@@ -1309,7 +1735,9 @@ class Bot:
 
         if OFFLINE_RE.search(text):
             self.offline_hits += 1
+            self._note_connect_failure()
             self._delay = min(60.0, self.reconnect * (2 ** (self.offline_hits - 1)))
+            self.swarm.persist()
             return
 
         m = OUTDATED_RE.search(text)
@@ -1324,6 +1752,8 @@ class Bot:
                 self._delay = 60.0
                 return
             self._set_protocol(p)
+            self.swarm.confirmed_protocol = p
+            self.swarm.persist()
             self.log(f"server wants {m.group(1)} — probing up to proto {p} "
                      f"(waiting {PROTO_PROBE_DELAY:.0f}s)")
             self._delay = PROTO_PROBE_DELAY
@@ -1333,10 +1763,16 @@ class Bot:
         if m:
             p = max(47, self.protocol - 1)
             self._set_protocol(p)
+            self.swarm.confirmed_protocol = p
+            self.swarm.persist()
             self.log(f"client too new ({m.group(1)}) — probing down to "
                      f"proto {p}")
             self._delay = PROTO_PROBE_DELAY
             return
+
+        # unknown / generic kick while never having connected -> back off
+        if state != "play":
+            self._note_connect_failure()
 
 
 # ==========================================================================
@@ -1419,17 +1855,33 @@ def parse_args():
                     default="auto",
                     help="teleport-confirm id position; auto = by packet size")
     ap.add_argument("--chat", default="",
-                    help="message, or a|b|c to rotate; {name} = bot name")
+                    help="message, or a|b|c to rotate; {name} = bot name; "
+                         "or path to a file to print line-per-message "
+                         "(loops forever, split at 240 chars)")
     ap.add_argument("--troll", action="store_true",
                     help="troll mode: spam chat with built-in troll messages")
+    ap.add_argument("--chat-enable", action="store_true",
+                    help="force re-enable chat: clears the persisted "
+                         "chat_disabled latch and saves it")
     ap.add_argument("--delay", type=float, default=30.0,
-                    help="seconds between chat messages per bot")
+                    help="seconds between chat messages per bot "
+                         "(min 0.3; also set --chat-gap lower)")
     ap.add_argument("--chat-gap", type=float, default=1.5,
                     help="min seconds between any two chat lines (swarm-wide)")
     ap.add_argument("--chat-id", type=lambda s: int(s, 0), default=None,
                     help="override serverbound chat_message packet id")
     ap.add_argument("--chat-format", choices=("auto", "text", "plain", "modern"),
                     default="auto", help="chat packet payload layout")
+    ap.add_argument("--heartbeat", type=float, default=Bot.HEARTBEAT,
+                    help="seconds between stay-alive position broadcasts")
+    ap.add_argument("--persist", dest="persist", action="store_true",
+                    default=True,
+                    help="remember protocol/redirect/teleport layout across "
+                         "restarts (default on)")
+    ap.add_argument("--no-persist", dest="persist", action="store_false",
+                    help="disable the state file")
+    ap.add_argument("--state-file", default=STATE_FILE_DEFAULT,
+                    help="path to the persisted state json")
     ap.add_argument("--debug", action="store_true",
                     help="print every received packet id")
     ap.add_argument("--no-ping", action="store_true",
@@ -1445,6 +1897,54 @@ async def amain(args) -> int:
         print(f"unknown version {args.version!r} — pass --proto N", flush=True)
         return 2
 
+    if args.troll and not args.chat:
+        args.chat = "troll"
+
+    # --chat pointing at an existing file prints the file line-per-message
+    file_lines = None
+    if args.chat and os.path.isfile(args.chat):
+        try:
+            file_lines = load_file_chat_lines(args.chat)
+        except OSError as exc:
+            print(f"could not read chat file {args.chat!r}: {exc}",
+                  flush=True)
+            return 2
+        if not file_lines:
+            print(f"chat file {args.chat!r} has no content — nothing to print",
+                  flush=True)
+            return 2
+
+    swarm = Swarm(min_interval=args.connect_delay,
+                  chat=args.chat, chat_interval=args.delay,
+                  chat_gap=args.chat_gap, chat_id=args.chat_id,
+                  chat_format=args.chat_format,
+                  teleport_layout=args.teleport_layout,
+                  troll=args.troll,
+                  persist=args.persist, state_file=args.state_file)
+    swarm.expected_bots = count       # join barrier: chat waits for everyone
+    if file_lines is not None:
+        swarm.file_mode = True
+        swarm.file_lines = file_lines
+        swarm.chat_text = ""            # file owns the chat slot now
+    if args.chat_enable and swarm.chat_disabled:
+        print("chat: DISABLED persisted flag found — clearing it "
+              "(--chat-enable)", flush=True)
+        swarm.chat_disabled = False
+        swarm.persist()
+
+    # a persisted redirect (Aternos/connect proxy) wins over the raw arg;
+    # the startup ping may still override it with a fresher proxy
+    if swarm.direct:
+        dhost, dport = swarm.direct
+        print(f"[persist] using saved redirect {dhost}:{dport}", flush=True)
+        host, port = dhost, dport
+
+    # prefer a previously *confirmed* protocol so we skip re-probing
+    if not args.proto and swarm.confirmed_protocol:
+        print(f"[persist] resuming on confirmed protocol "
+              f"{swarm.confirmed_protocol}", flush=True)
+        proto = swarm.confirmed_protocol
+
     if not args.no_ping:
         info = await status_ping(host, port)
         if info:
@@ -1456,32 +1956,46 @@ async def amain(args) -> int:
                     rhost, rport = m.group(1), int(m.group(2))
                     if (rhost, rport) != (host, port):
                         print(f"  -> MOTD advertises {rhost}:{rport} "
-                              f"(Aternos connect proxy), using that", flush=True)
+                              f"(Aternos connect proxy), using that",
+                              flush=True)
                         host, port = rhost, rport
 
     names = make_names(args.name, count)[::-1]
+    print("bot.py V30.6 (join-barrier chat, 0.3s floor)", flush=True)
     print(f"spawning {count} bot(s) -> {host}:{port} "
           f"(proto {proto}, {args.software}, "
           f"connect-delay {args.connect_delay}s, "
           f"eta ~{count * args.connect_delay:.0f}s)", flush=True)
     for nm in names:
         print(f"  - {nm}", flush=True)
-    if args.chat:
+    if swarm.file_mode:
+        print(f"file chat: {args.chat!r} — {len(swarm.file_lines)} chunks, "
+              f"line-per-message, looping forever, gap {args.chat_gap:.2f}s "
+              f"(--chat-gap 0 for max speed)", flush=True)
+    elif args.chat:
         print(f"chat: {args.chat!r} every {args.delay:.0f}s per bot "
               f"(global gap {args.chat_gap:.1f}s)", flush=True)
     if args.troll:
         print("troll mode: ON (chat spammer)", flush=True)
+    if swarm.chat_disabled:
+        print("chat: DISABLED (persisted — server rejected our chat)",
+              flush=True)
+    if swarm.teleport_layout:
+        # deprecated: layout is now auto-detected from the wire format
+        print("note: --teleport-layout is deprecated and ignored",
+              flush=True)
+    persist_label = f"on ({args.state_file})" if args.persist else "off"
+    print(f"persistence: {persist_label}", flush=True)
 
-    if args.troll and not args.chat:
-        args.chat = "troll"
-    swarm = Swarm(min_interval=args.connect_delay,
-                  chat=args.chat, chat_interval=args.delay,
-                  chat_gap=args.chat_gap, chat_id=args.chat_id,
-                  chat_format=args.chat_format,
-                  teleport_layout=args.teleport_layout,
-                  troll=args.troll)
+    if args.name not in swarm.state.get("names", []):
+        swarm.state.setdefault("names", [])
+        if args.name not in swarm.state["names"]:
+            swarm.state["names"].append(args.name)
+            swarm.persist()
+
     bots = [Bot(host=host, port=port, name=nm, protocol=proto,
-                swarm=swarm, reconnect=args.reconnect, debug=args.debug)
+                swarm=swarm, reconnect=args.reconnect, debug=args.debug,
+                heartbeat=args.heartbeat)
             for nm in names]
 
     try:
